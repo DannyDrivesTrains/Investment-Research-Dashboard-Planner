@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Investment Analyst Kanban - Full Process</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- Firebase SDKs -->
+    <script src="https://www.gstatic.com/firebasejs/11.6.1/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/11.6.1/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore-compat.js"></script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap');
+        
+        body { 
+            font-family: 'Inter', sans-serif; 
+            background-color: #f8fafc;
+            color: #1e293b;
+            margin: 0; padding: 0;
+            height: 100vh; overflow: hidden;
+        }
+
+        .kanban-scroll-container {
+            display: flex;
+            overflow-x: auto;
+            gap: 1.25rem;
+            padding: 1.5rem 0.5rem 3rem 0.5rem;
+            height: 100%;
+            -webkit-overflow-scrolling: touch;
+        }
+
+        .kanban-column { 
+            background-color: rgba(241, 245, 249, 0.85); 
+            border-radius: 2rem;
+            width: 320px;
+            flex-shrink: 0;
+            display: flex;
+            flex-direction: column;
+            border: 1px solid #e2e8f0;
+            max-height: 100%;
+        }
+
+        .draggable-card {
+            cursor: grab;
+            transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+
+        .draggable-card:active { cursor: grabbing; }
+
+        .custom-scrollbar::-webkit-scrollbar { height: 8px; width: 6px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 10px; }
+
+        .sync-pulse {
+            animation: sync-animation 2s infinite;
+        }
+        @keyframes sync-animation {
+            0% { opacity: 1; transform: scale(1); }
+            50% { opacity: 0.5; transform: scale(1.1); }
+            100% { opacity: 1; transform: scale(1); }
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef, useMemo } = React;
+
+        // Firebase Configuration
+        const firebaseConfig = JSON.parse(__firebase_config);
+        const app = firebase.initializeApp(firebaseConfig);
+        const auth = firebase.auth();
+        const db = firebase.firestore();
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'analyst-kanban-v3';
+
+        const PriorityBadge = ({ level }) => {
+            const styles = {
+                'High': 'bg-red-600 text-white shadow-sm shadow-red-100',
+                'Medium': 'bg-orange-500 text-white',
+                'Low': 'bg-slate-400 text-white'
+            };
+            return <span className={`px-2 py-0.5 rounded-md text-[8px] font-black uppercase tracking-wider ${styles[level]}`}>{level}</span>;
+        };
+
+        const App = () => {
+            const [user, setUser] = useState(null);
+            const [pipelines, setPipelines] = useState({ Property: [], Financials: [] });
+            const [activeSector, setActiveSector] = useState('Property');
+            const [isModalOpen, setIsModalOpen] = useState(false);
+            const [syncStatus, setSyncStatus] = useState('synced');
+
+            const columns = ['Back Burner', 'Queue', 'In Progress', 'Half-Done', 'Completed'];
+
+            // Initial Auth - Mandatory Rule 3
+            useEffect(() => {
+                const initAuth = async () => {
+                    if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                        await auth.signInWithCustomToken(__initial_auth_token);
+                    } else {
+                        await auth.signInAnonymously();
+                    }
+                };
+                initAuth();
+                const unsubscribe = auth.onAuthStateChanged(setUser);
+                return () => unsubscribe();
+            }, []);
+
+            // Real-time Sync - Mandatory Rule 1 & 2
+            useEffect(() => {
+                if (!user) return;
+                const docPath = `artifacts/${appId}/users/${user.uid}/data/workspace`;
+                const unsubscribe = db.doc(docPath).onSnapshot(
+                    (doc) => {
+                        if (doc.exists) {
+                            setPipelines(doc.data());
+                            setSyncStatus('synced');
+                        }
+                    },
+                    (error) => setSyncStatus('error')
+                );
+                return () => unsubscribe();
+            }, [user]);
+
+            const saveToCloud = async (newData) => {
+                if (!user) return;
+                setSyncStatus('saving');
+                try {
+                    await db.doc(`artifacts/${appId}/users/${user.uid}/data/workspace`).set(newData);
+                    setSyncStatus('synced');
+                } catch (e) {
+                    setSyncStatus('error');
+                }
+            };
+
+            const onDragStart = (e, id) => {
+                e.dataTransfer.setData("text/plain", id);
+            };
+
+            const onDrop = async (e, targetStatus) => {
+                e.preventDefault();
+                const id = e.dataTransfer.getData("text/plain");
+                const now = new Date();
+                const updatedList = pipelines[activeSector].map(item => 
+                    item.id === id ? { 
+                        ...item, 
+                        status: targetStatus, 
+                        lastUpdated: now.toLocaleDateString(),
+                        entryDate: now.toISOString() 
+                    } : item
+                );
+                const next = { ...pipelines, [activeSector]: updatedList };
+                setPipelines(next);
+                await saveToCloud(next);
+            };
+
+            const getDaysInStage = (isoDate) => {
+                if (!isoDate) return 0;
+                const diff = new Date() - new Date(isoDate);
+                return Math.floor(diff / (1000 * 60 * 60 * 24));
+            };
+
+            return (
+                <div className="h-screen flex flex-col bg-[#fcfdfe]">
+                    <header className="bg-white border-b border-slate-200 px-8 py-4 flex justify-between items-center z-40 shadow-sm">
+                        <div className="flex items-center gap-10">
+                            <div className="flex items-center gap-3">
+                                <div className="bg-red-600 p-2 rounded-xl text-white shadow-lg shadow-red-100">
+                                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeWidth="3" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                                </div>
+                                <div>
+                                    <h1 className="text-lg font-black tracking-tighter uppercase text-slate-800 leading-none">Process Cloud</h1>
+                                    <div className="flex items-center gap-1.5 mt-1">
+                                        <div className={`w-1.5 h-1.5 rounded-full ${syncStatus === 'synced' ? 'bg-green-500' : syncStatus === 'saving' ? 'bg-blue-500 sync-pulse' : 'bg-red-500'}`}></div>
+                                        <span className="text-[7px] font-black text-slate-400 uppercase tracking-widest">
+                                            {syncStatus === 'synced' ? 'Work Secured' : syncStatus === 'saving' ? 'Saving Process...' : 'Sync Error'}
+                                        </span>
+                                    </div>
+                                </div>
+                            </div>
+                            <div className="flex bg-slate-100 p-1 rounded-xl border border-slate-200">
+                                {['Property', 'Financials'].map(s => (
+                                    <button key={s} onClick={() => setActiveSector(s)} className={`px-5 py-2 rounded-lg text-[10px] font-black transition-all ${activeSector === s ? 'bg-white shadow-md text-red-600' : 'text-slate-500 hover:text-slate-700'}`}>
+                                        {s.toUpperCase()}
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+                        <div className="flex items-center gap-4">
+                            <div className="text-right">
+                                <p className="text-[8px] font-black text-slate-300 uppercase leading-none mb-1">Session ID</p>
+                                <p className="text-[10px] font-bold text-slate-500">{user?.uid?.slice(0, 12) || 'Connecting...'}</p>
+                            </div>
+                        </div>
+                    </header>
+
+                    <main className="flex-1 overflow-hidden p-8 flex flex-col">
+                        <div className="flex justify-between items-end mb-8">
+                            <div>
+                                <h2 className="text-4xl font-black tracking-tighter uppercase text-slate-800 leading-none mb-1">{activeSector}</h2>
+                                <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Investment Research Pipeline</p>
+                            </div>
+                            <button onClick={() => setIsModalOpen(true)} className="bg-red-600 text-white px-10 py-4 rounded-2xl text-[11px] font-black uppercase tracking-widest shadow-2xl shadow-red-100 hover:-translate-y-1 transition-all">
+                                + Add Target
+                            </button>
+                        </div>
+
+                        <div className="flex-1 overflow-hidden">
+                            <div className="kanban-scroll-container custom-scrollbar">
+                                {columns.map(status => (
+                                    <div 
+                                        key={status} 
+                                        onDragOver={(e) => e.preventDefault()}
+                                        onDrop={(e) => onDrop(e, status)}
+                                        className={`kanban-column p-5 ${status === 'Back Burner' ? 'bg-slate-100/50 border-dashed' : ''}`}
+                                    >
+                                        <div className="flex justify-between mb-6 px-2">
+                                            <span className={`text-[11px] font-black uppercase tracking-widest ${status === 'Back Burner' ? 'text-slate-400' : 'text-slate-500'}`}>
+                                                {status}
+                                            </span>
+                                            <span className="bg-white px-3 py-1 rounded-lg text-[10px] font-black shadow-sm border border-slate-200 text-slate-400">
+                                                {(pipelines[activeSector] || []).filter(i => i.status === status).length}
+                                            </span>
+                                        </div>
+
+                                        <div className="space-y-4 overflow-y-auto flex-1 custom-scrollbar">
+                                            {(pipelines[activeSector] || []).filter(i => i.status === status).map(item => {
+                                                const days = getDaysInStage(item.entryDate);
+                                                const activeStages = ['Queue', 'In Progress', 'Half-Done'];
+                                                const isStale = activeStages.includes(status) && days > 7;
+                                                
+                                                return (
+                                                    <div 
+                                                        key={item.id} 
+                                                        draggable 
+                                                        onDragStart={(e) => onDragStart(e, item.id)}
+                                                        className={`draggable-card bg-white p-6 rounded-[2rem] border ${isStale ? 'border-orange-300' : 'border-slate-200'} shadow-sm hover:shadow-xl hover:border-red-200 transition-all ${status === 'Back Burner' ? 'opacity-70 grayscale-[0.5] hover:opacity-100 hover:grayscale-0' : ''}`}
+                                                    >
+                                                        <div className="flex justify-between items-start mb-4">
+                                                            <PriorityBadge level={item.priority} />
+                                                            {isStale && (
+                                                                <span className="text-[8px] font-black text-orange-600 animate-pulse bg-orange-50 px-2 py-0.5 rounded-full border border-orange-100 uppercase tracking-tighter">
+                                                                    ⚠️ {days}D STUCK
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                        <h4 className="font-black text-slate-800 text-lg leading-tight mb-1">{item.name}</h4>
+                                                        <p className="text-[10px] text-red-600 font-black mb-4 uppercase">{item.ticker}</p>
+                                                        
+                                                        {status !== 'Back Burner' && (
+                                                            <div className="mb-4">
+                                                                <div className="h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
+                                                                    <div 
+                                                                        className={`h-full transition-all duration-1000 ${status === 'Completed' ? 'bg-green-500' : 'bg-red-500'}`}
+                                                                        style={{ width: status === 'Completed' ? '100%' : status === 'Half-Done' ? '60%' : status === 'In Progress' ? '25%' : '5%' }}
+                                                                    ></div>
+                                                                </div>
+                                                            </div>
+                                                        )}
+
+                                                        <div className="flex justify-between items-center mt-2 pt-4 border-t border-slate-50">
+                                                            <div className="px-2 py-1 rounded-full bg-slate-100 text-[9px] font-black uppercase text-slate-500 border border-slate-200">{item.analyst}</div>
+                                                            <span className="text-[8px] text-slate-300 font-black uppercase tracking-widest">{item.lastUpdated}</span>
+                                                        </div>
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    </main>
+
+                    {/* New Target Modal */}
+                    {isModalOpen && (
+                        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-md z-50 flex items-center justify-center p-6">
+                            <div className="bg-white rounded-[3rem] w-full max-w-md p-10 shadow-2xl border border-slate-100">
+                                <h3 className="text-2xl font-black uppercase tracking-tighter mb-8 text-slate-900">Initiate Research</h3>
+                                <form onSubmit={async (e) => {
+                                    e.preventDefault();
+                                    const fd = new FormData(e.target);
+                                    const now = new Date();
+                                    const newI = {
+                                        id: Date.now().toString(),
+                                        name: fd.get('name'),
+                                        ticker: fd.get('ticker').toUpperCase(),
+                                        priority: fd.get('priority'),
+                                        analyst: fd.get('analyst'),
+                                        status: fd.get('initialStatus'),
+                                        entryDate: now.toISOString(),
+                                        lastUpdated: now.toLocaleDateString()
+                                    };
+                                    const next = { ...pipelines, [activeSector]: [newI, ...(pipelines[activeSector] || [])] };
+                                    setPipelines(next);
+                                    await saveToCloud(next);
+                                    setIsModalOpen(false);
+                                }} className="space-y-5">
+                                    <div>
+                                        <label className="text-[10px] font-black uppercase text-slate-400 mb-2 block tracking-widest">Asset Name</label>
+                                        <input name="name" className="w-full p-4 bg-slate-50 rounded-2xl font-bold border border-slate-200 outline-none focus:bg-white focus:border-red-500 transition-all" required />
+                                    </div>
+                                    <div>
+                                        <label className="text-[10px] font-black uppercase text-slate-400 mb-2 block tracking-widest">Ticker</label>
+                                        <input name="ticker" className="w-full p-4 bg-slate-50 rounded-2xl font-bold border border-slate-200 outline-none focus:bg-white focus:border-red-500 transition-all" required />
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-4">
+                                        <div>
+                                            <label className="text-[10px] font-black uppercase text-slate-400 mb-2 block tracking-widest">Priority</label>
+                                            <select name="priority" className="w-full p-4 bg-slate-50 rounded-2xl font-bold border border-slate-200 outline-none">
+                                                <option>High</option><option selected>Medium</option><option>Low</option>
+                                            </select>
+                                        </div>
+                                        <div>
+                                            <label className="text-[10px] font-black uppercase text-slate-400 mb-2 block tracking-widest">Initial Status</label>
+                                            <select name="initialStatus" className="w-full p-4 bg-slate-50 rounded-2xl font-bold border border-slate-200 outline-none">
+                                                <option value="Queue">Queue</option>
+                                                <option value="Back Burner">Back Burner</option>
+                                            </select>
+                                        </div>
+                                    </div>
+                                    <div>
+                                        <label className="text-[10px] font-black uppercase text-slate-400 mb-2 block tracking-widest">Lead Analyst</label>
+                                        <select name="analyst" className="w-full p-4 bg-slate-50 rounded-2xl font-bold border border-slate-200 outline-none">
+                                            <option>Daniel</option><option>Takalani</option><option>Both</option>
+                                        </select>
+                                    </div>
+                                    <div className="flex gap-4 pt-6">
+                                        <button type="button" onClick={() => setIsModalOpen(false)} className="flex-1 py-4 font-black uppercase text-slate-400 text-[10px] tracking-widest">Cancel</button>
+                                        <button type="submit" className="flex-[2] bg-red-600 text-white py-4 rounded-2xl font-black uppercase text-[10px] tracking-widest shadow-xl shadow-red-100">Add to Pipeline</button>
+                                    </div>
+                                </form>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
